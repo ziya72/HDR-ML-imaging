@@ -33,3 +33,4 @@ data/
 .env.*
 .DS_Store
 Thumbs.db
+*.ipynb

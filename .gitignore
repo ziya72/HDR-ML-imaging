@@ -1,0 +1,35 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints/
+
+# Large generated outputs
+models/
+outputs/
+checkpoints/
+data/
+
+# Model weights / dataset artifacts
+*.pth
+*.ckpt
+*.h5
+*.npy
+*.npz
+
+# Logs / env files
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

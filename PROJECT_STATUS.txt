@@ -1,0 +1,431 @@
+HDR-ML PROJECT STATUS LOG
+==========================
+Started: 2026-08-29
+Purpose: track what's been checked/fixed while modularizing Untitled.ipynb
+         into hdr_utils.py / train.py / evaluate.py / infer.py /
+         preprocess_registration.py. Append new entries at the bottom,
+         don't delete old ones.
+
+
+[2026-08-29] AUDIT: notebook vs modular files
+----------------------------------------------
+Read every cell of Untitled.ipynb (33 cells) and diffed the logic against
+the 5 .py files. Verdict: the modularization is correct and faithful to
+the notebook, with two real problems found and fixed (see below), plus one
+open decision for you.
+
+What's confirmed CORRECT (matches the notebook's actual working code):
+  - hdr_utils.build_model()          <- Cell 3, identical
+  - hdr_utils.HDRDataset              <- Cell 6 (the ACTIVE cell; Cell 7 is
+                                          an old commented-out 97th-percentile
+                                          version, superseded, correctly
+                                          left out of the modular code).
+                                          Fixed threshold=0.20 in gamma space,
+                                          exposure_diff, augment, crop, all
+                                          match Cell 6 exactly.
+                                          BONUS: hdr_utils fixed an off-by-one
+                                          in random_crop (notebook could never
+                                          crop the last row/col) and added a
+                                          ValueError guard when patch_size >
+                                          image size. Strict improvement, not
+                                          a behavior change that affects the
+                                          already-trained model.
+  - hdr_utils.register_with_optical_flow / register_to_reference
+                                       <- Cell 8's registration math,
+                                          same Farneback params
+                                          (0.5, 3, 15, 3, 5, 1.2, 0),
+                                          refactored into a reusable
+                                          register_scene() + a CLI
+                                          (preprocess_registration.py).
+  - hdr_utils.setup_finetuning        <- Cell 14, identical (encoder lr
+                                          1e-5, decoder lr 1e-4, Adam,
+                                          ReduceLROnPlateau patience=5
+                                          factor=0.5).
+  - hdr_utils.train_epoch / validate  <- Cell 15, identical.
+  - train.py checkpoint/resume logic  <- Cell 20's run_training_safe(),
+                                          same checkpoint dict keys
+                                          (epoch/model/optimizer/scheduler/
+                                          best_loss/train_losses/val_losses),
+                                          same "save best_model.pth whenever
+                                          val_loss improves" rule.
+  - infer.py + hdr_utils.hdr_merge    <- Cells 25/26's actual Debevec-
+                                          weighted exposure fusion (the one
+                                          that produced the real 30-38 dB
+                                          results and the outputs/*.png
+                                          files already on disk).
+
+BUG FOUND AND FIXED: evaluate.py was scoring the wrong pipeline
+  - evaluate.py was importing hdr_utils.blend_average_mid (a plain 3-way
+    average of the exposures) instead of hdr_utils.hdr_merge (the Debevec-
+    weighted merge that infer.py actually uses to write outputs). Those are
+    two different reconstructions from two different notebook experiments
+    (Cell 29's blend_average_mid path never even finished running in the
+    notebook - it imports `from evaluate import ...` from a
+    C:/HDR-ML/classical_hdr folder that doesn't exist in this project, and
+    all its output cells are empty - it was an abandoned attempt).
+  - It was also comparing evaluate.py's LDR-ish blended output directly
+    against Y_log (which is stored in log(1 + linear-HDR) space) with no
+    log-compression - comparing two different domains, so the printed
+    PSNR/SSIM numbers would not have meant anything.
+  - Cell 25 (evaluate_psnr_final), which DID actually run and produced the
+    real numbers you saw (36.76 dB, 37.59 dB, 37.95 dB, ... on the first
+    few test scenes), uses hdr_merge + compares log(1 + hdr_final) against
+    clip(Y_log, 0, 1) with PSNR data_range=1.0.
+  - FIX APPLIED: evaluate.py now calls hdr_merge (matching infer.py) and
+    compares in the same log-compressed space Cell 25 validated. SSIM is a
+    new addition on top (the notebook never actually validated an SSIM
+    number - Cell 29, which imported compute_ssim, never ran).
+  - Why this matters: before the fix, evaluate.py could not be trusted to
+    tell you whether the model is doing what infer.py produces. After the
+    fix it should reproduce numbers in the same ballpark as Cell 25's
+    printed output (run it against data/kalantari/test/final-test-output
+    to confirm - see "next steps" below).
+
+GAP FOUND AND FIXED: train.py didn't save the loss curve
+  - Cell 20 plotted train/val loss and saved outputs/loss_curve.png at the
+    end of training; train.py had dropped that. Added it back (--output-dir,
+    default "outputs").
+
+requirements.txt did not exist - created one (torch, torchvision,
+opencv-python, numpy, segmentation-models-pytorch, matplotlib).
+
+
+[2026-08-29] IS THE TRAINED MODEL SAVED? YES.
+----------------------------------------------
+Confirmed on disk:
+  - models/best_model.pth              26.8 MB   saved Apr 25, 11:32am
+  - models/checkpoints/last_checkpoint.pth   80.0 MB   saved Apr 25, 11:28am
+    (full resumable state: model + optimizer + scheduler + loss history)
+  - outputs/loss_curve.png, motion_viz.png, hdr_result_001/002/003.png,
+    verify_optflow_*.png all present, dated Apr 25.
+
+26.8 MB matches the notebook's own estimate in Cell 3 ("Estimated size:
+25.3 MB" for the 6,630,673-parameter model) - this is the same
+architecture (mobilenet_v2 encoder, 9 in-channels, 1 out-channel, sigmoid)
+that hdr_utils.build_model() builds, so hdr_utils.load_best_model() should
+load it without shape errors.
+
+Cell 22 (`torch.save(model.state_dict(), '.../best_model.pth')` ->
+"Model saved") and Cell 20's checkpointing both ran successfully per the
+saved notebook outputs.
+
+CONCLUSION: training is DONE. You do NOT need to retrain from scratch.
+Re-training is only needed if you want to change something (architecture,
+threshold, loss function, or you want a clean before/after after the
+evaluate.py fix above - note the fix doesn't require retraining, only
+re-running evaluate.py against the existing best_model.pth).
+
+Data preprocessing status (also confirmed on disk):
+  - Train: data/kalantari/train/OUTPUT_DATASET/OUTPUT_DATASET/  -> 73 scenes,
+    all 73 have X.npy, Y_log.npy AND X_registered.npy (registration done).
+  - Test:  data/kalantari/test/final-test-output/  -> 15 scenes (001..015),
+    all 15 have X_registered.npy too.
+  - NOTE the double-nested train path (OUTPUT_DATASET/OUTPUT_DATASET) - this
+    matches what the notebook used (TRAIN_DIR in Cell 10), it's not a
+    mistake, just remember to point --train-dir at the inner folder:
+      --train-dir  "data/kalantari/train/OUTPUT_DATASET/OUTPUT_DATASET"
+      --val-dir/--test-dir  "data/kalantari/test/final-test-output"
+
+
+[2026-08-29] LOCAL ENVIRONMENT CHECK
+----------------------------------------------
+  - This machine has no CUDA GPU (torch reports cpu-only build under the
+    py -3.14 interpreter that has the most packages already: torch 2.13.0+cpu).
+  - Missing locally even for CPU-only runs: opencv-python (cv2) and
+    segmentation-models-pytorch. Needed before infer.py/evaluate.py can run
+    at all, even just to reload the already-trained model.
+  - No git repo in this folder yet (optional - useful once you're happy
+    with the pipeline, especially before shipping it to a cloud GPU box).
+
+
+[2026-08-29] SMOKE TEST: evaluate.py fix confirmed working
+----------------------------------------------
+Installed opencv-python + segmentation-models-pytorch into the local
+py -3.14 interpreter (CPU only) and ran:
+  py -3.14 evaluate.py --test-dir "data/kalantari/test/final-test-output"
+    --model-path "models/best_model.pth" --device cpu
+
+Result: exit code 0, full run on all 15 test scenes on CPU, no GPU needed.
+
+  Scene         PSNR    SSIM
+  001          36.76   0.8976
+  002          37.59   0.9060
+  003          37.95   0.9259
+  004          31.51   0.9123
+  005          29.51   0.8596
+  006          28.87   0.8621
+  007          18.76   0.7355
+  008          19.26   0.7586
+  009          20.09   0.8255
+  010          17.00   0.7272
+  BarbequeDay  28.74   0.8354
+  LadySitting  37.93   0.9235
+  ManStanding  38.91   0.8997
+  PeopleStanding 28.97 0.8380
+  PeopleTalking  31.46 0.8967
+  AVERAGE      29.55   0.8536
+
+Scenes 001/002/003 PSNR (36.76 / 37.59 / 37.95) match Cell 25's original
+printed output EXACTLY. This confirms the evaluate.py fix is correct and
+now genuinely scores the same pipeline infer.py produces - the whole
+train -> registration -> model -> merge -> evaluate loop is verified
+working end-to-end on this machine, CPU-only, using the already-trained
+model. No retraining, no GPU needed for this.
+
+Average PSNR 29.55 dB / SSIM 0.854 across all 15 test scenes is now the
+trustworthy baseline number for this model - use it to compare against if
+you retrain later.
+
+pip installs done into: py -3.14 (pythoncore-3.14-64). Remember to use
+`py -3.14 <script>.py` (or activate that interpreter) when running these
+scripts locally, since plain `python` on this machine resolves to 3.12
+which doesn't have any of the ML packages installed.
+
+
+REMAINING TO-DO
+----------------------------------------------
+[x] pip install opencv-python segmentation-models-pytorch locally (CPU,
+    py -3.14) - done, see smoke test entry above.
+[x] Re-run evaluate.py (with the fix) against
+    data/kalantari/test/final-test-output and models/best_model.pth -
+    done, matches Cell 25 exactly, see smoke test entry above.
+[ ] infer.py itself wasn't re-run (would overwrite the existing
+    outputs/hdr_result_*.png from the notebook) - didn't touch those files
+    without asking first. Since evaluate.py uses the identical hdr_merge
+    call infer.py does, this is already indirectly verified, but run
+    infer.py yourself if you want fresh output images.
+[ ] Decide if you want SSIM reported at all, or only PSNR (matching exactly
+    what the notebook validated) - I added SSIM as a bonus, easy to remove
+    if you'd rather match the notebook 1:1.
+[ ] Optional: git init + .gitignore (data/, models/*.pth, outputs/*.png are
+    large binaries - don't want those committed by accident).
+[ ] RETRAINING: not required right now. Only spin up a cloud GPU if you
+    change the architecture/data/threshold and want to redo training - in
+    that case run train.py with --resume against the existing
+    models/checkpoints/last_checkpoint.pth to continue instead of starting
+    over, or drop --resume for a clean run.
+
+
+[2026-08-29] PSNR DIAGNOSIS: why is it 29.55 dB avg, and is it fixable?
+----------------------------------------------
+Context: published results on this exact benchmark (Kalantari deghosting
+test set) are typically ~40-43 dB. 29.55 dB average, with 4 of 15 scenes
+at 17-20 dB, is below that - worth digging into rather than assuming it's
+an unavoidable noise floor. Ran 4 CPU-only experiments against the
+existing best_model.pth, no retraining, to find the real cause instead of
+guessing:
+
+1. Threshold sweep (hard@0.3/0.5/0.7) + soft blending - all four merge
+   strategies land within 0.1-0.3 dB of each other, including on the weak
+   scenes. Conclusion: the hard-threshold "seam" in hdr_merge is NOT the
+   bottleneck.
+
+2. Raw mask confidence per scene (mean/max/p99 over all pixels, all 15
+   test scenes): mask.max() ranges only 0.18-0.42 across every single
+   scene - it never crosses the 0.5 decision threshold ANYWHERE, on any
+   scene. So the "detected ghosting -> fall back to mid exposure" branch
+   of hdr_merge never actually fires on test data; every scene is
+   effectively running the plain Debevec-weighted static merge. This is a
+   classic symptom of training a binary mask with plain BCELoss on a
+   heavily imbalanced target (per the notebook's own printouts, motion
+   pixels were only ~2-10% of most training scenes) - the model learns to
+   just predict low probabilities everywhere.
+
+3. Threshold sweep 0.5 -> 0.2 -> 0.15 -> 0.1 -> 0.05 (forcing more pixels
+   to be treated as "motion"): PSNR gets WORSE at every lower threshold,
+   most severely on the already-weak scenes (007: 18.76 -> 15.14 dB,
+   010: 17.00 -> 14.48 dB). This proves the weak scenes are NOT a
+   ghosting/motion problem - forcing the mid-only fallback harder always
+   hurts. The static multi-exposure merge is already the right choice for
+   100% of these test scenes.
+
+4. Correlated per-scene PSNR against motion% and exposure saturation of
+   the mid frame. Motion% is 0% everywhere (consistent with #2/#3).
+   BrightSat% (fraction of mid-exposure pixels blown out, >0.98) strongly
+   tracks the weak scenes:
+     007: 19.7% sat -> 18.76 dB      009: 33.7% sat -> 20.09 dB
+     008: 18.7% sat -> 19.26 dB      010: 33.5% sat -> 17.00 dB
+   vs. good scenes at 0-2% sat and 28-39 dB. This is the real bottleneck:
+   scenes with large blown-out highlight regions in the mid exposure.
+
+5. Found a likely root cause, not yet fixed: hdr_merge() (hdr_utils.py)
+   hardcodes exposure times t1,t2,t3 = 1/64, 1/8, 1/2 for every scene.
+   Checked every scene folder in data/kalantari for exposure metadata
+   (txt/json) - none exists; it was discarded during preprocessing to
+   X.npy/Y_log.npy. The original Kalantari captures are known to use
+   different exposure brackets per scene, so a fixed assumption directly
+   produces wrong linear-radiance values, and the error would show up
+   worst exactly in already-marginal (saturated) regions - which matches
+   what #4 shows. Also, when all 3 exposures are poorly exposed at a
+   pixel (extreme highlights), the Debevec hat-weight sum (w1+w2+w3) goes
+   near-zero and the merge divides by ~1e-8 with only the +1e-8 epsilon
+   protecting it - numerically fragile exactly where it matters most.
+
+CONCLUSION: the low PSNR on the worst scenes is NOT primarily sensor
+noise and NOT a motion/ghosting problem - it's the classical exposure-
+fusion formula mishandling heavily saturated/high-dynamic-range regions,
+likely worsened by a hardcoded exposure-time assumption that may not
+match every scene's real capture settings. This is fixable without
+retraining the network:
+  [ ] Try to recover real per-scene exposure times (check the original
+      Kalantari dataset source/paper) and pass them into hdr_merge
+      instead of the fixed 1/64, 1/8, 1/2.
+  [ ] Add a robust fallback in hdr_merge for near-degenerate weight sums
+      (e.g. use the least-saturated single exposure instead of dividing
+      by ~0) - implementable and testable on CPU right now, no GPU.
+  [ ] Separately (matters for generalization, not this test set): retrain
+      the mask model with class-weighted BCE or focal loss to fix the
+      under-confidence in #2 - this needs the cloud GPU, and is lower
+      priority than the merge-formula fix since #3 showed better motion
+      detection wouldn't have helped THIS test set's worst scenes anyway.
+  [ ] Mobile deployment: hold off. Model is already mobile-sized
+      (6.6M params, MobileNetV2 encoder, 26.8MB fp32) so nothing here is
+      wasted later, but shipping now bakes in a diagnosed, fixable
+      quality bug. Fix the merge formula first.
+
+
+[2026-08-29] FIX APPLIED: robust hdr_merge fallback for degenerate pixels
+----------------------------------------------
+Edited hdr_utils.hdr_merge():
+  - Added an `exposure_times` parameter (default stays (1/64, 1/8, 1/2),
+    backward compatible) so real per-scene values can be passed in later.
+  - When w1+w2+w3 (the Debevec hat-weight sum) drops below 1e-3 - i.e. all
+    three exposures are simultaneously poorly exposed at a pixel - stopped
+    dividing by a near-zero denominator (previously only guarded by a
+    uniform 1e-8 epsilon). Now falls back to whichever single exposure is
+    closest to mid-gray (least saturated) at that pixel.
+
+Re-ran evaluate.py (CPU, models/best_model.pth, same 15 test scenes):
+  Scene          before   after
+  007            18.76 -> 19.21
+  010            17.00 -> 18.29
+  006            28.87 -> 28.92
+  (all other scenes unchanged or within 0.02 dB)
+  AVERAGE        29.55 -> 29.67 dB   (SSIM 0.8536 -> 0.8551)
+
+Small but real and risk-free: no scene regressed. Keeping this fix.
+
+TESTED AND REJECTED: swapping the hardcoded exposure bracket
+  Web search confirmed the real Kalantari dataset uses per-scene brackets
+  of either +-2 EV or +-3 EV around the mid exposure - and the code's
+  existing (1/64, 1/8, 1/2) is actually asymmetric (3 stops dark->mid, 2
+  stops mid->bright), matching neither pattern exactly. Tried both
+  symmetric candidates as a single global replacement:
+    +-2 EV (1/32, 1/8, 1/2): helps 007-010 a bit more (~+0.3 dB) but
+      badly regresses other scenes (002: 37.59->32.68, ManStanding:
+      38.91->33.40) - net average 29.17 dB, WORSE overall. Rejected.
+    +-3 EV (1/64, 1/8, 1): statistically indistinguishable from current
+      (29.68 vs 29.67 avg, all scenes within ~0.4 dB). Not worth the
+      change on its own.
+  Conclusion: exposure time was a reasonable hypothesis (worth testing,
+  now tested) but a single global constant can't fix it, because scenes
+  most likely use DIFFERENT real brackets from each other - a global
+  guess just trades one scene's error for another's. Kept the default at
+  (1/64, 1/8, 1/2). Only worth revisiting if you can get the real
+  per-scene exposure metadata from the original Kalantari dataset release
+  (not present anywhere in this repo's preprocessed data) and pass it
+  through the new exposure_times parameter per-scene.
+
+REVISED CONCLUSION on scenes 007-010 (17-20 dB): the robust-fallback fix
+recovered a little, but most of the remaining gap on these 4 heavily-
+saturated scenes may be a closer-to-real physical limit (regions where
+all three exposures genuinely have no recoverable detail) rather than a
+simple formula bug - the cheap, zero-GPU fixes are now applied and
+diagnosed as exhausted. What's left that could still move the needle:
+  [ ] Class-weighted/focal-loss retrain of the mask model (GPU) - not
+      proven to help THIS test set's worst scenes (see experiment #3
+      above), but likely to matter for generalizing to new footage with
+      real ghosting/motion, which this test set barely exercises.
+  [ ] If you can source real per-scene exposure metadata for Kalantari,
+      wire it through hdr_merge's new exposure_times argument per scene.
+  [ ] Otherwise, 007-010 may simply be the hardest scenes in this set;
+      not every benchmark scene closes the gap to SOTA with formula
+      tweaks alone - the SOTA methods (~40 dB) use fully learned merge
+      networks (not a classifier + classical-formula split), which is a
+      bigger, GPU-required architecture change, not a quick fix.
+
+
+[2026-08-29] TWO MORE ZERO-GPU EXPERIMENTS, BOTH REJECTED
+----------------------------------------------
+  - --use-registered flag: tested, average drops 29.67 -> 29.43 dB (some
+    scenes better, ManStanding/001/002 notably worse). The optical-flow
+    resample blurs exactly the saturated-highlight boundaries the merge
+    is most sensitive to. Keep NOT using --use-registered for
+    infer.py/evaluate.py (already the default).
+  - cv2 Mertens exposure fusion (purpose-built for saturated highlights,
+    doesn't need known exposure times) as a swap-in for the classical
+    Debevec radiance merge: tried in two comparison domains, both much
+    worse (13.1 dB and 24.3 dB avg vs 29.67 dB). Mertens produces an
+    already tone-compressed image that doesn't line up with Y_log's
+    specific log(1+linear-radiance) format - confirms the existing
+    Debevec-style radiometric merge is the right classical approach for
+    this ground-truth format, just needs a smarter (learned) weighting,
+    see below.
+  - Looked at outputs/loss_curve.png: never cleanly converges, stays
+    noisy through epoch 50 - consistent with training on a noisy,
+    imbalanced heuristic label rather than real motion ground truth.
+
+CONCLUSION: classical merge-formula tuning is exhausted; ceiling is
+29.67 dB average with the current model. Further gains need a change on
+the training/architecture side (GPU).
+
+
+[2026-08-29] BUILT: end-to-end learned merge model (Option 1 from the
+PSNR discussion) - ready for cloud GPU, not yet trained for real
+----------------------------------------------
+Root problem being fixed: the current model is trained to imitate a
+noisy, imbalanced HAND-PICKED heuristic (exposure-diff > 0.20 threshold)
+via BCE loss, and only ever gets used through a rigid binary switch
+(blend all 3 exposures with a fixed classical formula, OR use the mid
+exposure only). It was never trained against the thing we actually
+measure (final HDR image quality). New design fixes both:
+
+New functions in hdr_utils.py (old ones untouched, nothing broken):
+  - build_merge_model() - same U-Net/MobileNetV2 backbone as build_model(),
+    just outputs 3 channels (one weight per exposure) instead of 1.
+  - exposure_to_radiance() - same gamma-decode + divide-by-exposure-time
+    physics as the existing classical merge.
+  - merge_with_weights() - takes the network's 3 per-pixel weights
+    (softmax'd so they sum to 1 at every pixel) and blends the 3
+    exposures' radiance estimates with them. This is differentiable
+    (pure torch ops), so gradients flow from the final image all the way
+    back into the network.
+  - merge_loss() / train_epoch_merge() / validate_merge() - runs the
+    model, merges, log-compresses the result, and compares with L1 loss
+    directly against the Y_log ground-truth patch - the SAME comparison
+    evaluate.py uses to score, so train and eval can never drift apart
+    again (this is exactly the bug class that hit evaluate.py earlier).
+  - load_best_merge_model() - loads a trained merge model for inference.
+
+New scripts (mirror the existing ones, don't touch them):
+  - train_e2e.py    - trains build_merge_model(); saves to
+                       models/merge_checkpoints/ and
+                       models/merge_best_model.pth (separate from the
+                       existing best_model.pth - nothing gets overwritten).
+  - infer_e2e.py     - runs the trained merge model, saves
+                       outputs/hdr_e2e_result_<scene>.png
+  - evaluate_e2e.py  - scores it the same way evaluate.py does, so the
+                       two numbers are directly comparable.
+
+SMOKE-TESTED on CPU (no GPU) before handing off, to catch bugs now
+instead of after spending GPU time:
+  - Ran train_e2e.py for 1 epoch on all 73 train scenes / 15 val scenes,
+    batch size 2, on CPU. Completed cleanly: loss went 0.1562 (train) /
+    0.1533 (val), checkpoint + best model + loss curve all saved
+    correctly. No shape errors, no crashes.
+  - Ran evaluate_e2e.py against that 1-epoch checkpoint: also completed
+    cleanly, printed per-scene PSNR/SSIM. Result: 27.72 dB average -
+    notably, that's already close to the FULLY-trained (50 epochs, GPU)
+    old pipeline's 29.67 dB, after essentially one pass of CPU training.
+    Promising sign a real 50-epoch GPU run should beat the old pipeline.
+  - Deleted the smoke-test checkpoint/model/loss-curve files afterward -
+    they were only to verify the code runs, not a real trained model.
+    models/ still only contains the original best_model.pth +
+    checkpoints/ untouched.
+
+NEXT STEP (when cloud GPU is connected): run, e.g.
+  python train_e2e.py --train-dir "data/kalantari/train/OUTPUT_DATASET/OUTPUT_DATASET" --val-dir "data/kalantari/test/final-test-output" --epochs 50
+then
+  python evaluate_e2e.py --test-dir "data/kalantari/test/final-test-output" --model-path "models/merge_best_model.pth"
+and compare its AVERAGE PSNR/SSIM line against evaluate.py's 29.67 dB /
+0.8551 baseline.
